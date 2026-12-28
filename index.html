@@ -1,0 +1,743 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1117" />
+  <title>Slide Rule Controller</title>
+  <script>
+    (function () {
+      const MQTT_SOURCES = [
+        "https://unpkg.com/mqtt/dist/mqtt.min.js",
+        "https://cdn.jsdelivr.net/npm/mqtt/dist/mqtt.min.js",
+        "./mqtt.min.js"
+      ];
+      let loadPromise = null;
+
+      function injectScript(src) {
+        return new Promise((resolve, reject) => {
+          const s = document.createElement("script");
+          s.src = src;
+          s.async = false;
+          s.onload = () => {
+            if (window.mqtt && typeof window.mqtt.connect === "function") resolve(src);
+            else reject(new Error(`mqtt global missing after ${src}`));
+          };
+          s.onerror = () => reject(new Error(`failed to load ${src}`));
+          document.head.appendChild(s);
+        });
+      }
+
+      window.ensureMqttLoaded = function ensureMqttLoaded() {
+        if (window.mqtt && typeof window.mqtt.connect === "function") {
+          return Promise.resolve("cached");
+        }
+        if (loadPromise) return loadPromise;
+
+        loadPromise = (async () => {
+          let lastErr = null;
+          for (const src of MQTT_SOURCES) {
+            try {
+              const loadedFrom = await injectScript(src);
+              return loadedFrom;
+            } catch (err) {
+              lastErr = err;
+            }
+          }
+          throw lastErr || new Error("All MQTT library sources failed");
+        })();
+
+        return loadPromise;
+      };
+
+      window.ensureMqttLoaded().catch(() => {});
+    })();
+  </script>
+  <style>
+    :root {
+      --bg: #0b1117;
+      --panel: #131c26;
+      --panel-2: #192533;
+      --border: #283c52;
+      --text: #e6f1ff;
+      --muted: #8da6bd;
+      --accent: #4fd1c5;
+      --accent-2: #f6ad55;
+      --danger: #fc8181;
+      --ok: #68d391;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      min-height: 100dvh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    .app {
+      min-height: 100dvh;
+      max-width: 440px;
+      margin: 0 auto;
+      padding:
+        calc(6px + env(safe-area-inset-top))
+        calc(8px + env(safe-area-inset-right))
+        calc(10px + env(safe-area-inset-bottom))
+        calc(8px + env(safe-area-inset-left));
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .bar {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 6px 8px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 36px;
+    }
+    .dot {
+      width: 9px; height: 9px; border-radius: 50%;
+      background: var(--danger); flex: 0 0 auto;
+    }
+    .dot.ok { background: var(--ok); }
+    .telemetry {
+      flex: 1;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--accent-2);
+      font-size: 11px;
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    button, input, select {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 13px;
+    }
+    button {
+      cursor: pointer;
+      font-weight: 600;
+      padding: 6px 9px;
+      touch-action: manipulation;
+    }
+    button:active { transform: scale(0.97); }
+    button.primary { background: #1d4e56; border-color: var(--accent); }
+    button.warn { background: #5a262b; border-color: var(--danger); }
+    button.go { background: #184e3c; border-color: var(--ok); color: #d9f99d; }
+    button.op { background: #1a2d42; border-color: #3d638a; color: var(--accent); }
+
+    .ops {
+      display: grid;
+      grid-template-columns: 1fr 68px 1fr 56px;
+      gap: 6px;
+      align-items: stretch;
+    }
+    .ops input, .ops select {
+      width: 100%;
+      padding: 6px 8px;
+      font-size: 16px;
+      font-weight: 600;
+    }
+    .active-field { border-color: var(--accent) !important; box-shadow: 0 0 0 1px var(--accent); }
+
+    .controls {
+      display: grid;
+      grid-template-columns: minmax(96px, 118px) auto minmax(64px, 1fr) auto auto;
+      gap: 5px;
+      align-items: center;
+    }
+    .controls select { padding: 6px 6px; font-size: 12px; min-width: 0; }
+    .controls button { padding: 6px 8px; font-size: 12px; white-space: nowrap; }
+    .home-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 6px;
+      white-space: nowrap;
+    }
+    .home-pill input { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); }
+
+    .calc-line {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 7px 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--accent);
+    }
+    .calc-meta {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .conv-select {
+      width: 100%;
+      padding: 7px 9px;
+      font-size: 12px;
+      color: var(--text);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    .conn-strip {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .conn-strip button {
+      padding: 9px 12px;
+      font-size: 13px;
+    }
+
+    .keypad {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 7px;
+      flex: 0 0 auto;
+    }
+    .key {
+      aspect-ratio: 1 / 1;
+      width: 100%;
+      padding: 4px;
+      font-size: clamp(19px, 5.2vw, 24px);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      line-height: 1.05;
+    }
+    .key small {
+      font-size: 10px;
+      color: var(--muted);
+      font-weight: 600;
+      margin-top: 3px;
+    }
+
+    .drawer {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 9, 14, 0.82);
+      display: none;
+      align-items: flex-end;
+      z-index: 9999;
+    }
+    .drawer.open { display: flex; }
+    .drawer-panel {
+      width: 100%;
+      max-width: 440px;
+      margin: 0 auto;
+      max-height: 82dvh;
+      overflow-y: auto;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      border-radius: 14px 14px 0 0;
+      padding: 12px;
+      display: grid;
+      gap: 10px;
+    }
+    .drawer label { font-size: 11px; color: var(--muted); display: flex; flex-direction: column; gap: 3px; }
+    .drawer input[type="text"], .drawer input[type="password"], .drawer select { padding: 8px; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .log {
+      height: 220px;
+      overflow-y: auto;
+      background: #070b10;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="bar">
+      <span id="connDot" class="dot"></span>
+      <span id="connText" style="font-size:12px;font-weight:700;">Off</span>
+      <span id="telemetryBar" class="telemetry mono">raw:0 home:0 C1_D1</span>
+      <button id="btnOpenCfg" type="button" style="padding:5px 8px;font-size:11px;">CFG</button>
+      <button id="btnOpenLog" type="button" style="padding:5px 8px;font-size:11px;">LOG</button>
+    </div>
+
+    <div class="ops">
+      <input id="valA" class="active-field mono" inputmode="decimal" value="4" aria-label="Operand A" />
+      <select id="opSelect" class="mono" aria-label="Operation">
+        <option value="MUL" selected>MUL</option>
+        <option value="DIV">DIV</option>
+      </select>
+      <input id="valB" class="mono" inputmode="decimal" value="5" aria-label="Operand B" />
+      <button id="btnExecute" type="button" class="go">GO</button>
+    </div>
+
+    <div class="controls">
+      <select id="modeSelect" aria-label="Usage Mode">
+        <option value="Traditional Slide Rule" selected>Trad. Rule</option>
+        <option value="Direct Result">Direct</option>
+      </select>
+      <label class="home-pill"><input id="alwaysHome" type="checkbox" checked />HOME</label>
+      <button id="btnHome" type="button" class="op">Home</button>
+      <button id="btnStop" type="button" class="warn">STOP</button>
+      <button id="btnBksp" type="button">⌫</button>
+    </div>
+
+    <div class="calc-line mono">
+      <span id="calcSummary">4 × 5 = 20</span>
+      <span id="calcMeta" class="calc-meta">nominal_log10</span>
+    </div>
+
+    <select id="convSelect" class="conv-select" aria-label="Conversion Preset">
+      <option value="">Conversion / Setting (D over C)...</option>
+
+      <optgroup label="Length">
+        <option value="127|5">1 Inch = 25.4 mm — 127 over 5</option>
+        <option value="89|292">1 Foot = 0.3048 m — 89 over 292</option>
+        <option value="32|35">1 Yard = 0.9144 m — 32 over 35</option>
+        <option value="140|87">1 Mile = 1.6093 km — 140 over 87</option>
+      </optgroup>
+
+      <optgroup label="Speed">
+        <option value="38|33">1 Knot = 1.151 Miles — 38 over 33</option>
+        <option value="22|15">1 MPH = 1.467 ft/s — 22 over 15</option>
+        <option value="88|1">1 MPH = 88 ft/min — 88 over 1</option>
+        <option value="18|38">1 MPH = 0.447 m/s — 18 over 38</option>
+        <option value="134|5">1 MPH = 26.82 m/min — 134 over 5</option>
+        <option value="140|87">1 MPH = 1.609 km/h — 140 over 87</option>
+        <option value="0.00508|1">1 ft/min = 0.00508 m/s — 0.00508 over 1</option>
+      </optgroup>
+
+      <optgroup label="Area">
+        <option value="200|31">1 Sq. in. = 6.4516 cm² — 200 over 31</option>
+        <option value="13|140">1 Sq. ft. = 0.0929 m² — 13 over 140</option>
+        <option value="51|61">1 Sq. yd. = 0.8361 m² — 51 over 61</option>
+        <option value="70|173">1 Acre = 0.4047 Hectare — 70 over 173</option>
+      </optgroup>
+
+      <optgroup label="Volume">
+        <option value="590|36">1 Cub. in. = 16.387 cm³ — 590 over 36</option>
+        <option value="3|106">1 Cub. ft. = 0.0283 m³ — 3 over 106</option>
+        <option value="29|6700">1 Cub. in. = 0.00433 U.S. gal — 29 over 6700</option>
+        <option value="1750|234">1 Cub. ft. = 7.481 U.S. gal — 1750 over 234</option>
+        <option value="85|3">1 Cub. ft. = 28.32 L — 85 over 3</option>
+        <option value="140|37">1 U.S. gal = 3.7854 L — 140 over 37</option>
+        <option value="800|27">1 U.S. fl oz = 29.57 mL — 800 over 27</option>
+      </optgroup>
+    </select>
+
+    <div class="conn-strip">
+      <button id="btnConnectQuick" type="button" class="primary">Connect</button>
+      <button id="btnDisconnectQuick" type="button" class="warn">Disconnect</button>
+    </div>
+
+    <div class="keypad" id="keypad"></div>
+  </div>
+
+  <div id="cfgDrawer" class="drawer" role="dialog" aria-label="Broker and Calibration">
+    <div class="drawer-panel">
+      <div class="row" style="justify-content:space-between;">
+        <strong>Broker &amp; Calibration</strong>
+        <button id="btnCloseCfg" type="button">Done</button>
+      </div>
+      <label>WebSocket URL (ws:// or wss://)
+        <input id="wsUrl" type="text" value="ws://glostabob.tplinkdns.com:9001" />
+      </label>
+      <div class="row">
+        <label style="flex:1;">Username <input id="mqttUser" type="text" value="username" /></label>
+        <label style="flex:1;">Password <input id="mqttPass" type="password" value="password" /></label>
+      </div>
+      <div class="row">
+        <button id="btnConnect" type="button" class="primary">Connect</button>
+        <button id="btnDisconnect" type="button" class="warn">Disconnect</button>
+        <label style="flex-direction:row;align-items:center;gap:5px;">
+          <input id="useCal" type="checkbox" checked /> Use calibration.json
+        </label>
+        <select id="calTable">
+          <option value="cw" selected>cw</option>
+          <option value="interp">interp</option>
+        </select>
+      </div>
+      <div class="row">
+        <input id="calFile" type="file" accept=".json,application/json" style="max-width:220px;" />
+        <span id="calStatus" class="mono" style="font-size:11px;color:var(--muted);">nominal fallback</span>
+      </div>
+      <div class="row">
+        <button id="btnPreset1" type="button" class="mono">15/3</button>
+        <button id="btnPreset2" type="button" class="mono">27/9</button>
+        <button id="btnPreset3" type="button" class="mono">45×4.5</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="logDrawer" class="drawer" role="dialog" aria-label="MQTT Log">
+    <div class="drawer-panel">
+      <div class="row" style="justify-content:space-between;">
+        <strong>MQTT / Engine Log</strong>
+        <div class="row">
+          <button id="btnClearLog" type="button">Clear</button>
+          <button id="btnCloseLog" type="button">Done</button>
+        </div>
+      </div>
+      <div id="logBox" class="log mono"></div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const TOPIC_CMD = "glosta/sliderule/cmd";
+      const TOPIC_ACK = "glosta/sliderule/ack";
+      const TOPIC_STATE = "glosta/sliderule/state";
+      const GRADUATIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+      let calData = null;
+      let stepsPerRev = 4096;
+      let activeField = "A";
+      let mqttClient = null;
+      let connectingInFlight = false;
+      const el = (id) => document.getElementById(id);
+
+      function openDrawer(id) { const d = el(id); if (d) d.classList.add("open"); }
+      function closeDrawer(id) { const d = el(id); if (d) d.classList.remove("open"); }
+
+      function logMsg(tag, text) {
+        const ts = new Date().toTimeString().slice(0, 8);
+        const box = el("logBox");
+        if (!box) return;
+        box.textContent += `[${ts}] [${tag}] ${text}\n`;
+        box.scrollTop = box.scrollHeight;
+      }
+
+      window.addEventListener("error", (e) => {
+        logMsg("JS_ERR", `${e.message || "error"} @ ${e.lineno || 0}`);
+      });
+
+      function normalizeDecade(value) {
+        let v = Number(value);
+        if (!Number.isFinite(v) || v <= 0) return 1.0;
+        while (v < 1.0) v *= 10.0;
+        while (v >= 10.0) v /= 10.0;
+        return v;
+      }
+
+      function formatResult(num) {
+        if (!Number.isFinite(num)) return "?";
+        return Number(num.toPrecision(6)).toString();
+      }
+
+      function updateCalcPreview(stepsInfo = null) {
+        const a = Number(el("valA").value.trim());
+        const b = Number(el("valB").value.trim());
+        const op = el("opSelect").value;
+        const sym = op === "MUL" ? "×" : "÷";
+        if (!Number.isFinite(a) || !Number.isFinite(b) || el("valA").value.trim() === "" || el("valB").value.trim() === "") {
+          el("calcSummary").textContent = `${el("valA").value || "?"} ${sym} ${el("valB").value || "?"} = ?`;
+          return;
+        }
+        if (op === "DIV" && b === 0) {
+          el("calcSummary").textContent = `${a} ÷ 0 = err`;
+          return;
+        }
+        const res = op === "MUL" ? a * b : a / b;
+        el("calcSummary").textContent = `${a} ${sym} ${b} = ${formatResult(res)}`;
+        if (stepsInfo) {
+          el("calcMeta").textContent = `${stepsInfo.steps} stp · ${stepsInfo.source}`;
+        }
+      }
+
+      function computeCalibratedSteps(value, cal, table = "cw", sprDefault = 4096) {
+        const v = normalizeDecade(value);
+        const spr = cal && Number.isFinite(Number(cal.steps_per_rev)) ? Number(cal.steps_per_rev) : sprDefault;
+        const ideal = Math.round(((Math.log10(v) % 1.0 + 1.0) % 1.0) * spr) % spr;
+        if (!cal) return { steps: ideal, source: "nominal_log10", spr };
+
+        const cwTable = table === "cw" && cal.cw && typeof cal.cw === "object" ? cal.cw : {};
+        const interpTable = cal.interpolated_offset_steps && typeof cal.interpolated_offset_steps === "object"
+          ? cal.interpolated_offset_steps : {};
+
+        const knots = GRADUATIONS.map((g) => {
+          const k = String(g);
+          let off;
+          if (cwTable[k] && Number.isFinite(Number(cwTable[k].offset_steps))) {
+            off = Number(cwTable[k].offset_steps) % spr;
+          } else if (Number.isFinite(Number(interpTable[k]))) {
+            off = Number(interpTable[k]) % spr;
+          } else {
+            off = Math.round(((Math.log10(g) % 1.0) * spr)) % spr;
+          }
+          return [Math.log10(g), ((off % spr) + spr) % spr];
+        });
+
+        let endOff = spr;
+        if (cwTable["1"] && Number.isFinite(Number(cwTable["1"].offset_steps))) {
+          endOff = spr + (((Number(cwTable["1"].offset_steps) % spr) + spr) % spr);
+        }
+        knots.push([1.0, endOff]);
+
+        const lv = Math.log10(v);
+        for (let i = 0; i < knots.length - 1; i++) {
+          const [l0, s0] = knots[i];
+          const [l1, s1] = knots[i + 1];
+          if (l0 <= lv && lv <= l1) {
+            const t = l1 === l0 ? 0.0 : (lv - l0) / (l1 - l0);
+            const s1Adj = s1 < s0 ? s1 + spr : s1;
+            const steps = Math.round(s0 + t * (s1Adj - s0)) % spr;
+            return { steps: ((steps % spr) + spr) % spr, source: table === "cw" ? "cal:cw" : "cal:interp", spr };
+          }
+        }
+        return { steps: ideal, source: "nominal_fallback", spr };
+      }
+
+      function setActiveField(field) {
+        activeField = field;
+        el("valA").classList.toggle("active-field", field === "A");
+        el("valB").classList.toggle("active-field", field === "B");
+      }
+
+      function applyDefaultModeForOp(op) {
+        el("modeSelect").value = op === "DIV" ? "Direct Result" : "Traditional Slide Rule";
+      }
+
+      function setConnected(ok, label) {
+        el("connDot").classList.toggle("ok", ok);
+        el("connText").textContent = label;
+      }
+
+      async function connectMqtt() {
+        if (connectingInFlight) return;
+        connectingInFlight = true;
+        setConnected(false, "Lib...");
+
+        try {
+          const loadedFrom = await window.ensureMqttLoaded();
+          if (loadedFrom && loadedFrom !== "cached") {
+            logMsg("MQTT_LIB", `Loaded mqtt.min.js from ${loadedFrom}`);
+          }
+        } catch (err) {
+          connectingInFlight = false;
+          setConnected(false, "NoLib");
+          logMsg("MQTT_LIB_ERR", `${err.message}. Place mqtt.min.js next to HTML for offline fallback.`);
+          return;
+        }
+
+        const mqttLib = window.mqtt;
+        if (!mqttLib || typeof mqttLib.connect !== "function") {
+          connectingInFlight = false;
+          setConnected(false, "NoLib");
+          logMsg("MQTT_ERR", "mqtt.connect unavailable");
+          return;
+        }
+
+        if (mqttClient) { try { mqttClient.end(true); } catch (_) {} }
+        const url = el("wsUrl").value.trim();
+        const username = el("mqttUser").value.trim() || undefined;
+        const password = el("mqttPass").value || undefined;
+        const clientId = "web-sliderule-" + Math.random().toString(16).slice(2, 8);
+        setConnected(false, "...");
+
+        mqttClient = mqttLib.connect(url, {
+          clientId,
+          username,
+          password,
+          keepalive: 30,
+          reconnectPeriod: 3000,
+          clean: true
+        });
+        connectingInFlight = false;
+
+        mqttClient.on("connect", () => {
+          setConnected(true, "Live");
+          logMsg("MQTT", `Connected ${url}`);
+          mqttClient.subscribe([TOPIC_ACK, TOPIC_STATE], { qos: 0 });
+        });
+        mqttClient.on("reconnect", () => setConnected(false, "Retry"));
+        mqttClient.on("offline", () => setConnected(false, "Off"));
+        mqttClient.on("error", (err) => logMsg("MQTT_ERR", err.message || String(err)));
+        mqttClient.on("message", (topic, payload) => {
+          const text = payload.toString();
+          if (topic === TOPIC_STATE) {
+            try {
+              const st = JSON.parse(text);
+              el("telemetryBar").textContent = `raw:${st.raw_steps ?? "?"} home:${st.home_steps ?? "?"} ${st.datum ?? "?"}`;
+            } catch (_) {}
+          } else if (topic === TOPIC_ACK) {
+            logMsg("RX_ACK", text);
+          }
+        });
+      }
+
+      function disconnectMqtt() {
+        connectingInFlight = false;
+        if (mqttClient) { try { mqttClient.end(true); } catch (_) {} mqttClient = null; }
+        setConnected(false, "Off");
+        logMsg("MQTT", "Disconnected");
+      }
+
+      function publishCmd(action, target, operands) {
+        if (!mqttClient || !mqttClient.connected) { logMsg("TX_ERR", "Not connected"); return; }
+        const payload = {
+          schema: "sliderule.cmd.v1",
+          cmd_id: `web-${Math.floor(Date.now() / 1000)}-${Math.random().toString(16).slice(2, 8)}`,
+          action, mode: "RUN", operands, target, timestamp_ms: Date.now(),
+        };
+        mqttClient.publish(TOPIC_CMD, JSON.stringify(payload), { qos: 0 });
+        logMsg(`TX_${action}`, JSON.stringify(target));
+      }
+
+      function sendHome() {
+        publishCmd("HOME", { scale: "D_OVER_C", steps_per_rev: stepsPerRev, calibration_enabled: Boolean(el("useCal").checked && calData) }, { reason: "manual_home" });
+      }
+
+      function sendStop() {
+        publishCmd("STOP", { scale: "D_OVER_C" }, { reason: "manual_stop" });
+      }
+
+      function executeOperation(forceHomeFirst = null, stageOverride = null) {
+        const a = Number(el("valA").value.trim());
+        const b = Number(el("valB").value.trim());
+        if (!Number.isFinite(a) || !Number.isFinite(b)) { logMsg("ERR", "Bad A/B"); updateCalcPreview(); return; }
+        const op = el("opSelect").value;
+        if (op === "DIV" && b === 0) { logMsg("ERR", "Div/0"); updateCalcPreview(); return; }
+        const rawResult = op === "MUL" ? a * b : a / b;
+        const normA = normalizeDecade(a);
+        const normResult = normalizeDecade(rawResult);
+        const activeCal = el("useCal").checked ? calData : null;
+        const isTrad = el("modeSelect").value === "Traditional Slide Rule";
+        const calc = computeCalibratedSteps(isTrad ? normA : normResult, activeCal, el("calTable").value, stepsPerRev);
+        updateCalcPreview(calc);
+        const returnHomeFirst = forceHomeFirst !== null ? Boolean(forceHomeFirst) : Boolean(el("alwaysHome").checked);
+        publishCmd("MOVE_ABS", {
+          scale: "D_OVER_C",
+          value: isTrad ? normA : normResult,
+          angle_deg: Number(((calc.steps / calc.spr) * 360.0).toFixed(3)),
+          steps: calc.steps,
+          steps_per_rev: calc.spr,
+          return_home_first: returnHomeFirst,
+          direction: "cw",
+          shortest_path: false,
+          calibration_source: calc.source,
+        }, { op, a, b, result: rawResult, stage: stageOverride || (isTrad ? "cw_index" : "cw_direct") });
+        logMsg("CALC", `${a} ${op === "MUL" ? "*" : "/"} ${b} = ${rawResult} -> ${calc.steps}`);
+      }
+
+      function runPreset(a, op, b) {
+        el("valA").value = a; el("opSelect").value = op; applyDefaultModeForOp(op); el("valB").value = b;
+        closeDrawer("cfgDrawer");
+        executeOperation();
+      }
+
+      function handleKey(code) {
+        const targetEl = activeField === "A" ? el("valA") : el("valB");
+        if (/^[0-9]$/.test(code)) { targetEl.value += code; updateCalcPreview(); }
+        else if (code === "*") { if (!targetEl.value.includes(".")) { targetEl.value = (targetEl.value || "0") + "."; updateCalcPreview(); } }
+        else if (code === "#") sendHome();
+        else if (code === "A") { el("opSelect").value = "MUL"; applyDefaultModeForOp("MUL"); setActiveField("B"); updateCalcPreview(); }
+        else if (code === "B") { el("opSelect").value = "DIV"; applyDefaultModeForOp("DIV"); setActiveField("B"); updateCalcPreview(); }
+        else if (code === "C") { el("valA").value = ""; el("valB").value = ""; setActiveField("A"); updateCalcPreview(); }
+        else if (code === "D") executeOperation();
+      }
+
+      function buildKeypad() {
+        const keys = [
+          ["1", "1", ""], ["2", "2", ""], ["3", "3", ""], ["A", "A", "MUL"],
+          ["4", "4", ""], ["5", "5", ""], ["6", "6", ""], ["B", "B", "DIV"],
+          ["7", "7", ""], ["8", "8", ""], ["9", "9", ""], ["C", "C", "CLR"],
+          ["*", "*", "."], ["0", "0", ""], ["#", "#", "HOME"], ["D", "D", "GO"],
+        ];
+        const grid = el("keypad");
+        grid.innerHTML = "";
+        for (const [code, label, sub] of keys) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "key" + (["A", "B"].includes(code) ? " op" : code === "D" ? " go" : code === "C" ? " warn" : "");
+          btn.innerHTML = sub ? `${label}<small>${sub}</small>` : label;
+          btn.addEventListener("click", () => handleKey(code));
+          grid.appendChild(btn);
+        }
+      }
+
+      el("btnOpenCfg").addEventListener("click", () => openDrawer("cfgDrawer"));
+      el("btnCloseCfg").addEventListener("click", () => closeDrawer("cfgDrawer"));
+      el("btnOpenLog").addEventListener("click", () => openDrawer("logDrawer"));
+      el("btnCloseLog").addEventListener("click", () => closeDrawer("logDrawer"));
+      el("cfgDrawer").addEventListener("click", (ev) => { if (ev.target === el("cfgDrawer")) closeDrawer("cfgDrawer"); });
+      el("logDrawer").addEventListener("click", (ev) => { if (ev.target === el("logDrawer")) closeDrawer("logDrawer"); });
+
+      el("valA").addEventListener("focus", () => setActiveField("A"));
+      el("valB").addEventListener("focus", () => setActiveField("B"));
+      el("valA").addEventListener("input", () => updateCalcPreview());
+      el("valB").addEventListener("input", () => updateCalcPreview());
+      el("opSelect").addEventListener("change", (e) => { applyDefaultModeForOp(e.target.value); updateCalcPreview(); });
+      el("convSelect").addEventListener("change", (e) => {
+        const val = e.target.value;
+        if (!val) return;
+        const [d, c] = val.split("|");
+        el("valA").value = d;
+        el("valB").value = c;
+        el("opSelect").value = "DIV";
+        el("modeSelect").value = "Direct Result";
+        executeOperation(true, "conv_d_over_c");
+      });
+      el("btnConnectQuick").addEventListener("click", connectMqtt);
+      el("btnDisconnectQuick").addEventListener("click", disconnectMqtt);
+      el("btnConnect").addEventListener("click", connectMqtt);
+      el("btnDisconnect").addEventListener("click", disconnectMqtt);
+      el("btnExecute").addEventListener("click", () => executeOperation());
+      el("btnHome").addEventListener("click", sendHome);
+      el("btnStop").addEventListener("click", sendStop);
+      el("btnBksp").addEventListener("click", () => {
+        const targetEl = activeField === "A" ? el("valA") : el("valB");
+        targetEl.value = targetEl.value.slice(0, -1);
+        updateCalcPreview();
+      });
+      el("btnClearLog").addEventListener("click", () => { el("logBox").textContent = ""; });
+      el("btnPreset1").addEventListener("click", () => runPreset("15", "DIV", "3"));
+      el("btnPreset2").addEventListener("click", () => runPreset("27", "DIV", "9"));
+      el("btnPreset3").addEventListener("click", () => runPreset("45", "MUL", "4.5"));
+      el("calFile").addEventListener("change", async (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        try {
+          const parsed = JSON.parse(await file.text());
+          calData = parsed;
+          if (Number.isFinite(Number(parsed.steps_per_rev))) stepsPerRev = Number(parsed.steps_per_rev);
+          el("calStatus").textContent = `${file.name} (spr=${stepsPerRev})`;
+          logMsg("CAL", `Loaded ${file.name}`);
+        } catch (err) { logMsg("CAL_ERR", err.message); }
+      });
+
+      buildKeypad();
+      updateCalcPreview();
+
+      window.ensureMqttLoaded()
+        .then((src) => {
+          setConnected(false, "Off");
+          logMsg("INIT", `UI ready (mqtt loaded: ${src}).`);
+        })
+        .catch(() => {
+          setConnected(false, "NoLib");
+          logMsg("MQTT_LIB_ERR", "CDN fallback failed; place mqtt.min.js next to HTML or open LOG/DevTools.");
+        });
+    })();
+  </script>
+</body>
+</html>
